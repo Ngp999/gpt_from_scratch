@@ -12,6 +12,7 @@ from model.gpt import GPTLanguageModel
 from data.tokenizer import CharacterTokenizer
 
 
+
 def generate_text(
     model,
     tokenizer,
@@ -19,57 +20,42 @@ def generate_text(
     max_new_tokens,
     max_seq_length,
     temperature=1.0,
-    device="cpu",
+    device="cpu"
 ):
-    """Generate text autoregressively using the trained GPT model."""
-
     if temperature <= 0:
         raise ValueError("Temperature must be greater than zero")
 
-    if max_new_tokens < 0:
-        raise ValueError("max_new_tokens cannot be negative")
-
-    if not prompt:
-        raise ValueError("Prompt cannot be empty")
-
     model.eval()
 
-    # Encode prompt
     input_ids = tokenizer.encode(prompt).unsqueeze(0).to(device)
+
+    print(prompt, end="", flush=True)
 
     with torch.no_grad():
 
         for _ in range(max_new_tokens):
-
-            # Keep only the last context window
             input_context = input_ids[:, -max_seq_length:]
-
-            # Forward pass
             logits = model(input_context)
-
-            # Get predictions for the last position
             logits = logits[:, -1, :]
-
-            # Apply temperature
             logits = logits / temperature
-
-            # Convert logits to probabilities
             probabilities = torch.softmax(logits, dim=-1)
-
-            # Sample next token
             next_token = torch.multinomial(
                 probabilities,
-                num_samples=1,
+                num_samples=1
             )
-
-            # Append generated token
             input_ids = torch.cat(
                 (input_ids, next_token),
-                dim=1,
+                dim=1
             )
 
-    return tokenizer.decode(input_ids[0])
+            # Decode and immediately display the new character
+            generated_character = tokenizer.decode(
+                [next_token.item()]
+            )
 
+            print(generated_character, end="", flush=True)
+
+    print()  # New line after generation
 
 def main():
 
@@ -116,10 +102,10 @@ def main():
     generated_text = generate_text(
         model=model,
         tokenizer=tokenizer,
-        prompt="I love",
-        max_new_tokens=100,
+        prompt="What is the bias-variance tradeoff?",
+        max_new_tokens=1000,
         max_seq_length=config["max_seq_length"],
-        temperature=0.8,
+        temperature=0.2,
         device=device,
     )
 

@@ -1,13 +1,14 @@
 import torch
 import torch.nn as nn
-import math
+import torch.nn.functional as F
+
 
 class MultiHeadAttention(nn.Module):
-
     def __init__(self, embedding_dim, num_heads):
         super().__init__()
 
-        assert embedding_dim % num_heads == 0
+        if embedding_dim % num_heads != 0:
+            raise ValueError("embedding_dim must be divisible by num_heads")
 
         self.embedding_dim = embedding_dim
         self.num_heads = num_heads
@@ -19,65 +20,46 @@ class MultiHeadAttention(nn.Module):
         self.value = nn.Linear(embedding_dim, embedding_dim)
 
         # Final output projection
-        self.output_projection = nn.Linear(
-            embedding_dim,
-            embedding_dim
-        )
+        self.output_projection = nn.Linear(embedding_dim, embedding_dim)
 
     def forward(self, x):
+        batch_size, seq_length, _ = x.shape
 
-        batch_size, seq_length, embedding_dim = x.shape
-
-        # Step 1: Linear projections
+        # Project input into Q, K and V
         Q = self.query(x)
         K = self.key(x)
         V = self.value(x)
 
-        # Step 2: Split into multiple heads
-        Q = Q.view(batch_size, seq_length, self.num_heads, self.head_dim)
-        K = K.view(batch_size, seq_length, self.num_heads, self.head_dim)
-        V = V.view(batch_size, seq_length, self.num_heads, self.head_dim)
+        # Split embedding dimension into attention heads:
+        # (B, T, E) -> (B, H, T, head_dim)
+        Q = Q.view(
+            batch_size, seq_length, self.num_heads, self.head_dim
+        ).transpose(1, 2)
+        K = K.view(
+            batch_size, seq_length, self.num_heads, self.head_dim
+        ).transpose(1, 2)
+        V = V.view(
+            batch_size, seq_length, self.num_heads, self.head_dim
+        ).transpose(1, 2)
 
-        # Step 3: Transpose
-        Q = Q.transpose(1, 2)
-        K = K.transpose(1, 2)
-        V = V.transpose(1, 2)
-
-        # Step 4: Calculate attention scores
-        scores = Q @ K.transpose(-2, -1)
-
-        # Step 5: Scale attention scores
-        scores = scores / math.sqrt(self.head_dim)
-
-        # Step 6: Causal masking
-        mask = torch.tril(
-            torch.ones(seq_length, seq_length, device=x.device)
-        ).bool()
-
-        scores = scores.masked_fill(
-            ~mask,
-            float('-inf')
+        # PyTorch SDPA applies scaled dot-product attention.
+        # is_causal=True prevents each position from seeing future tokens.
+        # On supported CUDA hardware/dtypes, PyTorch can select an efficient
+        # attention kernel without materializing the full attention matrix.
+        head_output = F.scaled_dot_product_attention(
+            Q,
+            K,
+            V,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=True,
         )
 
-        # Step 7: Softmax
-        attention_weights = torch.softmax(
-            scores,
-            dim=-1
-        )
-
-        # Step 8: Weighted sum
-        head_output = attention_weights @ V
-
-        # Step 9: Concatenate attention heads
-        head_output = head_output.transpose(1, 2)
-
-        head_output = head_output.contiguous().view(
+        # Concatenate heads: (B, H, T, head_dim) -> (B, T, E)
+        head_output = head_output.transpose(1, 2).contiguous().view(
             batch_size,
             seq_length,
-            self.embedding_dim
+            self.embedding_dim,
         )
 
-        # Step 10: Final output projection
-        output = self.output_projection(head_output)
-
-        return output
+        return self.output_projection(head_output)

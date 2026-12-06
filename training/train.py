@@ -4,8 +4,6 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from config import MODEL_CONFIG, TRAIN_CONFIG
-
 import torch
 import torch.nn as nn
 
@@ -15,9 +13,14 @@ from data.tokenizer import CharacterTokenizer
 from data.dataset import get_batch
 
 
-# ==========================================
-# Evaluation Function
-# ==========================================
+def autocast_context(device, enabled):
+    """Return an autocast context; mixed precision is enabled only on CUDA."""
+    return torch.autocast(
+        device_type=device.type,
+        dtype=torch.float16,
+        enabled=enabled,
+    )
+
 
 @torch.no_grad()
 def estimate_loss(
@@ -28,170 +31,157 @@ def estimate_loss(
     block_size,
     device,
     eval_iters=10,
+    use_amp=False,
 ):
-    """Estimate average loss on the training and validation splits."""
-
+    """Estimate mean loss on train and validation splits."""
     was_training = model.training
     model.eval()
 
     results = {}
 
-    for split, data in [("train", train_data), ("val", val_data)]:
+    for split, split_data in (("train", train_data), ("val", val_data)):
         losses = torch.zeros(eval_iters)
 
         for k in range(eval_iters):
             x, y = get_batch(
-                data,
+                split_data,
                 batch_size,
                 block_size,
                 device,
             )
 
-            logits = model(x)
-            batch_size_actual, seq_length, vocab_size = logits.shape
+            with autocast_context(device, use_amp):
+                logits = model(x)
+                batch_size_actual, seq_length, vocab_size = logits.shape
+                logits = logits.reshape(
+                    batch_size_actual * seq_length,
+                    vocab_size,
+                )
+                targets = y.reshape(batch_size_actual * seq_length)
+                loss = nn.functional.cross_entropy(logits, targets)
 
-            logits = logits.reshape(
-                batch_size_actual * seq_length,
-                vocab_size,
-            )
-            targets = y.reshape(batch_size_actual * seq_length)
-
-            loss = nn.functional.cross_entropy(logits, targets)
             losses[k] = loss.item()
 
         results[split] = losses.mean().item()
 
-    # Restore the mode the model was in before evaluation.
     model.train(was_training)
-
     return results
 
 
-# ==========================================
-# Training Function
-# ==========================================
-
 def train():
-
-    # --------------------------------------
-    # 1. Read training text
-    # --------------------------------------
-
-    with open("data/input.txt", "r", encoding="utf-8") as file:
+    # 1. Load text and build character vocabulary
+    data_path = PROJECT_ROOT / "data" / "input.txt"
+    with open(data_path, "r", encoding="utf-8") as file:
         text = file.read()
 
     if not text:
-        raise ValueError("data/input.txt is empty.")
-
-    # --------------------------------------
-    # 2. Initialize tokenizer and encode data
-    # --------------------------------------
+        raise ValueError(f"Training file is empty: {data_path}")
 
     tokenizer = CharacterTokenizer(text)
     data = tokenizer.encode(text)
 
-    # --------------------------------------
-    # 3. Train / validation split
-    # --------------------------------------
-
+    # 2. Chronological train/validation split
     train_split = TRAIN_CONFIG["train_split"]
+    if not 0.0 < train_split < 1.0:
+        raise ValueError("train_split must be between 0 and 1")
+
     split_index = int(train_split * len(data))
-
-    train_data = data[:split_index]
+    train_data = data[:split_index]  # Keep corpus on CPU; batches move to GPU.
     val_data = data[split_index:]
-
-    print("Training data size:", len(train_data))
-    print("Validation data size:", len(val_data))
-
-    # --------------------------------------
-    # 4. Device configuration
-    # --------------------------------------
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print("Using device:", device)
-
-    train_data = train_data.to(device)
-    val_data = val_data.to(device)
 
     batch_size = TRAIN_CONFIG["batch_size"]
     block_size = TRAIN_CONFIG["block_size"]
-    eval_iters = 10
+    grad_accum_steps = TRAIN_CONFIG["gradient_accumulation_steps"]
+    eval_iters = TRAIN_CONFIG.get("eval_iters", 10)
 
     if len(train_data) <= block_size:
-        raise ValueError(
-            "Training dataset must contain more tokens than block_size."
-        )
-
+        raise ValueError("Training split must contain more tokens than block_size.")
     if len(val_data) <= block_size:
-        raise ValueError(
-            "Validation dataset must contain more tokens than block_size."
-        )
-
+        raise ValueError("Validation split must contain more tokens than block_size.")
     if block_size > MODEL_CONFIG["max_seq_length"]:
-        raise ValueError(
-            "block_size cannot exceed the model's max_seq_length."
+        raise ValueError("block_size cannot exceed max_seq_length.")
+    if grad_accum_steps < 1:
+        raise ValueError("gradient_accumulation_steps must be at least 1.")
+
+    # 3. Device and precision
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+
+    print(f"Device: {device}")
+    print(f"Vocabulary size: {tokenizer.vocab_size}")
+    print(f"Training tokens: {len(train_data):,}")
+    print(f"Validation tokens: {len(val_data):,}")
+    print(f"AMP enabled: {use_amp}")
+    print(
+        "Effective batch size:",
+        batch_size * grad_accum_steps,
+    )
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        print(
+            f"GPU: {torch.cuda.get_device_name(device)} "
+            f"({torch.cuda.get_device_properties(device).total_memory / 1024**3:.2f} GiB)"
         )
 
-    # --------------------------------------
-    # 5. Initialize GPT model
-    # --------------------------------------
-
+    # 4. Initialize model
     model = GPTLanguageModel(
         vocab_size=tokenizer.vocab_size,
         **MODEL_CONFIG,
     ).to(device)
 
-    print("Model initialized successfully!")
-
-    # --------------------------------------
-    # 6. Loss function and optimizer
-    # --------------------------------------
-
-    criterion = nn.CrossEntropyLoss()
+    parameter_count = sum(p.numel() for p in model.parameters())
+    print(f"Model parameters: {parameter_count:,}")
 
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=TRAIN_CONFIG["learning_rate"],
     )
 
-    # --------------------------------------
-    # 7. Training loop
-    # --------------------------------------
+    # FP16 gradients need scaling to reduce underflow.
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
+    # 5. Training loop. One iteration means one optimizer update.
     model.train()
+    optimizer.zero_grad(set_to_none=True)
 
-    for iteration in range(TRAIN_CONFIG["max_iterations"]):
+    max_iterations = TRAIN_CONFIG["max_iterations"]
+    eval_interval = TRAIN_CONFIG["eval_interval"]
+    max_grad_norm = TRAIN_CONFIG.get("max_grad_norm", 1.0)
 
-        x, y = get_batch(
-            train_data,
-            batch_size,
-            block_size,
-            device,
-        )
+    for iteration in range(max_iterations):
+        accumulated_loss = 0.0
 
-        # Forward pass
-        logits = model(x)
-        batch_size_actual, seq_length, vocab_size = logits.shape
+        for _ in range(grad_accum_steps):
+            x, y = get_batch(
+                train_data,
+                batch_size,
+                block_size,
+                device,
+            )
 
-        # CrossEntropyLoss expects (N, C) logits and (N,) targets.
-        logits = logits.reshape(
-            batch_size_actual * seq_length,
-            vocab_size,
-        )
-        targets = y.reshape(batch_size_actual * seq_length)
+            with autocast_context(device, use_amp):
+                logits = model(x)
+                batch_size_actual, seq_length, vocab_size = logits.shape
+                logits = logits.reshape(
+                    batch_size_actual * seq_length,
+                    vocab_size,
+                )
+                targets = y.reshape(batch_size_actual * seq_length)
+                loss = nn.functional.cross_entropy(logits, targets)
+                scaled_loss = loss / grad_accum_steps
 
-        loss = criterion(logits, targets)
+            scaler.scale(scaled_loss).backward()
+            accumulated_loss += loss.detach().item()
 
-        # Backpropagation and parameter update
+        # Unscale before clipping, then update once per accumulated batch.
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        scaler.step(optimizer)
+        scaler.update()
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
 
-        # ----------------------------------
-        # 8. Periodic evaluation
-        # ----------------------------------
-
-        if iteration % TRAIN_CONFIG["eval_interval"] == 0:
+        if iteration % eval_interval == 0:
             losses = estimate_loss(
                 model=model,
                 train_data=train_data,
@@ -200,18 +190,22 @@ def train():
                 block_size=block_size,
                 device=device,
                 eval_iters=eval_iters,
+                use_amp=use_amp,
             )
 
+            average_microbatch_loss = accumulated_loss / grad_accum_steps
             print(
-                f"Iteration: {iteration}, "
-                f"Train Loss: {losses['train']:.4f}, "
-                f"Validation Loss: {losses['val']:.4f}"
+                f"Step: {iteration:5d} | "
+                f"Batch loss: {average_microbatch_loss:.4f} | "
+                f"Train loss: {losses['train']:.4f} | "
+                f"Val loss: {losses['val']:.4f}"
             )
 
-    # --------------------------------------
-    # 9. Save trained model checkpoint
-    # --------------------------------------
+            if device.type == "cuda":
+                peak_gb = torch.cuda.max_memory_allocated(device) / 1024**3
+                print(f"Peak allocated GPU memory: {peak_gb:.2f} GiB")
 
+    # 6. Save model and enough metadata to reconstruct it later
     checkpoint = {
         "model_state_dict": model.state_dict(),
         "model_config": {
@@ -222,15 +216,16 @@ def train():
         "chars": tokenizer.chars,
     }
 
-    torch.save(checkpoint, "gpt_model.pth")
+    checkpoint_path = PROJECT_ROOT / "gpt_model.pth"
+    torch.save(checkpoint, checkpoint_path)
 
-    print("\nTraining completed!")
-    print("Model saved successfully: gpt_model.pth")
+    print("\nTraining completed.")
+    print(f"Checkpoint saved to: {checkpoint_path}")
 
+    if device.type == "cuda":
+        peak_gb = torch.cuda.max_memory_allocated(device) / 1024**3
+        print(f"Final peak allocated GPU memory: {peak_gb:.2f} GiB")
 
-# ==========================================
-# Entry Point
-# ==========================================
 
 if __name__ == "__main__":
     train()
