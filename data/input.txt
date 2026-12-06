@@ -1,0 +1,4 @@
+I love machine learning.
+Machine learning is interesting.
+I love deep learning.
+Deep learning uses neural networks.
